@@ -1,0 +1,216 @@
+# ==============================================================================
+# DSA Analyzer - Full Stack Docker Compose Architecture
+# ==============================================================================
+# Services:
+#   - frontend:       React 18 + Vite SPA served via Nginx (port 80)
+#   - backend:        Spring Boot 3.3.5 REST API (port 8080)
+#   - mysql:          MySQL 8.0 relational database (port 3306)
+#   - judge0-server:  Judge0 CE 1.13.1 sandboxed execution engine (port 2358)
+#   - judge0-worker:  Judge0 isolated background execution worker
+#   - judge0-db:      PostgreSQL 13 metadata store for Judge0
+#   - judge0-redis:   Redis 6.2 task queue for Judge0
+#
+# Startup:
+#   docker compose up --build -d
+# ==============================================================================
+
+version: '3.8'
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. Frontend Web Client (React + Nginx)
+  # ----------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: dsa-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - dsa-network
+
+  # ----------------------------------------------------------------------------
+  # 2. Backend Application API (Spring Boot 3.3.5)
+  # ----------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dsa-backend
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - SPRING_DATASOURCE_URL=jdbc:mysql://mysql:3306/dsa_analyzer?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+      - SPRING_DATASOURCE_USERNAME=root
+      - SPRING_DATASOURCE_PASSWORD=${DB_PASSWORD:-rootpassword}
+      - APP_JWT_SECRET=${JWT_SECRET:-404E635266556A586E3272357538782F413F4428472B4B6250645367566B5970}
+      - APP_JWT_EXPIRATION_MS=${JWT_EXPIRATION_MS:-86400000}
+      - APP_JUDGE0_BASE_URL=http://judge0-server:2358
+      - APP_JUDGE0_MOCK_MODE=${JUDGE0_MOCK_MODE:-true}
+      - APP_OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - APP_OPENROUTER_MODEL=${OPENROUTER_MODEL:-meta-llama/llama-3.2-3b-instruct:free}
+      - APP_OPENROUTER_MOCK_MODE=${OPENROUTER_MOCK_MODE:-false}
+      - APP_CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost,http://localhost:80,http://localhost:5173}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@dsaanalyzer.com}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-Admin@123456}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      judge0-server:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    networks:
+      - dsa-network
+
+  # ----------------------------------------------------------------------------
+  # 3. Relational Database (MySQL 8.0)
+  # ----------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.0
+    container_name: dsa-mysql
+    restart: unless-stopped
+    ports:
+      - "3307:3306"
+    environment:
+      - MYSQL_DATABASE=dsa_analyzer
+      - MYSQL_ROOT_PASSWORD=${DB_PASSWORD:-rootpassword}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_PASSWORD:-rootpassword}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - dsa-network
+
+  # ----------------------------------------------------------------------------
+  # 4. Sandboxed Code Execution API (Judge0 CE 1.13.1)
+  # ----------------------------------------------------------------------------
+  judge0-server:
+    image: judge0/judge0:1.13.1
+    container_name: dsa-judge0-server
+    restart: always
+    ports:
+      - "2358:2358"
+    environment:
+      - REDIS_HOST=judge0-redis
+      - REDIS_PORT=6379
+      - POSTGRES_HOST=judge0-db
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=judge0
+      - POSTGRES_USER=judge0
+      - POSTGRES_PASSWORD=${JUDGE0_DB_PASSWORD:-judge0_password}
+      - CPU_TIME_LIMIT=2.0
+      - CPU_EXTRA_TIME=1.0
+      - WALL_TIME_LIMIT=5.0
+      - MEMORY_LIMIT=262144
+      - STACK_LIMIT=64000
+      - MAX_PROCESSES_AND_OR_THREADS=60
+      - ENABLE_PER_PROCESS_AND_THREAD_TIME_LIMIT=true
+      - ENABLE_PER_PROCESS_AND_THREAD_MEMORY_LIMIT=true
+      - MAX_FILE_SIZE=4096
+      - NUMBER_OF_RUNS=1
+      - WAIT_RESULT_TIMEOUT=15.0
+    depends_on:
+      judge0-db:
+        condition: service_healthy
+      judge0-redis:
+        condition: service_started
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    networks:
+      - dsa-network
+
+  # ----------------------------------------------------------------------------
+  # 5. Judge0 Isolated Worker
+  # ----------------------------------------------------------------------------
+  judge0-worker:
+    image: judge0/judge0:1.13.1
+    container_name: dsa-judge0-worker
+    command: ["./scripts/workers"]
+    restart: always
+    privileged: true
+    environment:
+      - REDIS_HOST=judge0-redis
+      - REDIS_PORT=6379
+      - POSTGRES_HOST=judge0-db
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=judge0
+      - POSTGRES_USER=judge0
+      - POSTGRES_PASSWORD=${JUDGE0_DB_PASSWORD:-judge0_password}
+      - CPU_TIME_LIMIT=2.0
+      - MEMORY_LIMIT=262144
+    depends_on:
+      judge0-db:
+        condition: service_healthy
+      judge0-redis:
+        condition: service_started
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    networks:
+      - dsa-network
+
+  # ----------------------------------------------------------------------------
+  # 6. Judge0 PostgreSQL Database
+  # ----------------------------------------------------------------------------
+  judge0-db:
+    image: postgres:13-alpine
+    container_name: dsa-judge0-db
+    restart: always
+    environment:
+      - POSTGRES_DB=judge0
+      - POSTGRES_USER=judge0
+      - POSTGRES_PASSWORD=${JUDGE0_DB_PASSWORD:-judge0_password}
+    volumes:
+      - judge0-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U judge0 -d judge0"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dsa-network
+
+  # ----------------------------------------------------------------------------
+  # 7. Judge0 Redis Queue
+  # ----------------------------------------------------------------------------
+  judge0-redis:
+    image: redis:6.2-alpine
+    container_name: dsa-judge0-redis
+    restart: always
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - judge0-redis-data:/data
+    networks:
+      - dsa-network
+
+# ------------------------------------------------------------------------------
+# Persistent Storage Volumes
+# ------------------------------------------------------------------------------
+volumes:
+  mysql-data:
+    driver: local
+  judge0-db-data:
+    driver: local
+  judge0-redis-data:
+    driver: local
+
+# ------------------------------------------------------------------------------
+# Network Topology
+# ------------------------------------------------------------------------------
+networks:
+  dsa-network:
+    driver: bridge
